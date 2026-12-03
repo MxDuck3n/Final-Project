@@ -34,6 +34,8 @@ let scene3 = {
 const config = {
      type: Phaser.AUTO,
      parent: document.getElementById("game-container"),
+     // Use nearest-neighbor filtering for the pixel-art sprites.
+     pixelArt: true,
      scale: {
           width: 1150,
           height: 650,
@@ -64,6 +66,9 @@ let health;
 let healthText;
 let invulnerableUntil = 0;
 let isAlive = true;
+const skeletonAggroRange = 100; // Horizontal distance that triggers the skeleton's chase.
+const skeletonStopDistance = 40; // Stop close enough for the skeleton to overlap and attack.
+const skeletonWalkSpeed = 100; // Skeleton's horizontal chase speed in world units per second.
 
 function createForestBackground(scene) {
      const keys = [
@@ -148,7 +153,19 @@ function scene2create() {
 
     createForestBackground(this);
     
-    player = this.physics.add.sprite(1150 / 2, 650 / 2, "fumiko", 20);
+    // Start on the side-profile idle frame and scale the player to match the game view.
+    player = this.physics.add.sprite(1150 / 2, 650 / 2, "fumiko", 17);
+    player.setScale(2);
+
+    // Frames 19-22 are the looping run cycle; create it once across scene restarts.
+    if (!this.anims.exists("fumiko-run")) {
+        this.anims.create({
+            key: "fumiko-run",
+            frames: this.anims.generateFrameNumbers("fumiko", { start: 19, end: 22 }),
+            frameRate: 10,
+            repeat: -1
+        });
+    }
 
     player.body.setSize(20, 32);
 
@@ -205,9 +222,21 @@ function scene2create() {
     
      this.enemyHealth = 100;// The enemy's current health.
 
-     this.enemy = this.add.sprite(700, 632, "skeleton", 7);// Create the enemy sprite at position (800, 600) using the "skeleton" sprite sheet.
-     
-     this.physics.add.existing(this.enemy, true);// Add physics to the enemy and make it immovable.
+     // A movable, gravity-free body lets the skeleton chase along the ground.
+     this.enemy = this.physics.add.sprite(700, 618, "skeleton", 7).setScale(2);
+     this.enemy.body.setAllowGravity(false);
+     this.enemy.body.setCollideWorldBounds(true);
+     this.enemyAggro = false;
+
+     // Frames 9-11 are the skeleton's side-profile walking cycle.
+     if (!this.anims.exists("skeleton-walk")) {
+         this.anims.create({
+             key: "skeleton-walk",
+             frames: this.anims.generateFrameNumbers("skeleton", { start: 9, end: 11 }),
+             frameRate: 8,
+             repeat: -1
+         });
+     }
 
      this.enemyHealthText = this.add.text(900, 20, "Enemy: " + this.enemyHealth, {// Display the enemy's health on the screen.
         font: "24px Arial",
@@ -217,6 +246,18 @@ function scene2create() {
 
      this.physics.add.overlap(player, this.enemy, () => {// When the player overlaps with the enemy, damage the player.
         damagePlayer(20);
+    });
+
+    // Place a static bread pickup on the left side of the map.
+    const bread = this.add.sprite(150, 618, "items1", 103).setScale(2);
+    this.physics.add.existing(bread, true);
+
+    this.physics.add.overlap(player, bread, () => {
+        // Heal by 20 without exceeding the player's maximum health.
+        health = Math.min(maxHealth, health + 20);
+        healthText.setText("Health: " + health);
+        // Remove the pickup so it can only be collected once.
+        bread.destroy();
     });
 
     cursors = this.input.keyboard.createCursorKeys();
@@ -234,6 +275,33 @@ function scene2update(time, delta) {
 
     if (!isAlive) {// If the player is dead, don't process input or movement.
         return;
+    }
+
+    // Aggro starts inside the horizontal range and stays active for the rest of the scene.
+    if (this.enemy.active) {
+        const distanceToPlayer = player.x - this.enemy.x;
+        const absoluteDistance = Math.abs(distanceToPlayer);
+
+        if (!this.enemyAggro && absoluteDistance <= skeletonAggroRange) {
+            this.enemyAggro = true;
+        }
+
+        if (this.enemyAggro) {
+            // Side-profile frames face left by default, so flip when chasing right.
+            this.enemy.flipX = distanceToPlayer > 0;
+
+            // Walk until close enough to overlap the player; then stop in the idle frame.
+            if (absoluteDistance > skeletonStopDistance) {
+                this.enemy.body.setVelocityX(Math.sign(distanceToPlayer) * skeletonWalkSpeed);
+                this.enemy.anims.play("skeleton-walk", true);
+            } else {
+                this.enemy.body.setVelocityX(0);
+                this.enemy.anims.stop();
+                this.enemy.setFrame(7);
+            }
+        } else {
+            this.enemy.body.setVelocityX(0);
+        }
     }
     
     player.body.setVelocityX(0);// Reset the player's horizontal velocity to 0 at the start of each update cycle.
@@ -269,12 +337,24 @@ function scene2update(time, delta) {
     }
 
 
-    if (dashTime > 0) {
+    // Capture this before decrementing the timer so the dash pose lasts through its final update.
+    const isDashing = dashTime > 0;
+    // Keep dash, run, and idle poses mutually exclusive.
+    if (isDashing) {
         player.body.setVelocityX(facing * 700);// If the player is dashing, set the velocity to a high value in the facing direction.
 
         dashTime = Math.max(0, dashTime - delta);// Decrease the dash time by the delta time, ensuring it doesn't go below 0.
     }
 
+    if (isDashing) {
+        player.anims.stop();
+        player.setFrame(76);
+    } else if (player.body.velocity.x !== 0) {
+        player.anims.play("fumiko-run", true);
+    } else {
+        player.anims.stop();
+        player.setFrame(17);
+    }
 
     if (Phaser.Input.Keyboard.JustDown(cursors.up) && jumpsUsed < 2) {// If the up arrow key is pressed and the player has jumps left, make the player jump.
         player.body.setVelocityY(-550);
@@ -285,27 +365,28 @@ function scene2update(time, delta) {
 
     if (Phaser.Input.Keyboard.JustDown(this.attackKey)) {// If the attack key is pressed and the enemy is active, create a hitbox for the attack.
 
+        // Position the sword at the player's hand; its frame has transparent padding.
+        const swordX = player.x + facing * 35;
+        const swordY = player.y - 22;
+        // Center the hitbox on the sword's visible pixels at 2x scale.
+        const swordHitboxY = swordY + 20;
         const hitbox = this.add.rectangle(
-            player.x + facing * 25,
-            player.y,
-            50,
-            20,
+            swordX,
+            swordHitboxY,
+            60,
+            22,
             0x000000,
             0
-        );// Create a rectangle hitbox in front of the player based on the facing direction.
-
-
-
-        const swordOffsetY = -10;// Offset the sword hitbox slightly above the player's center for better alignment with the attack animation.
+        );
 
         const attackSprite = this.add.sprite(
-          hitbox.x,
-          hitbox.y + swordOffsetY,
+          swordX,
+          swordY,
           "items1",
           0
      ).setOrigin(0.5, 0.5);// Create a sprite for the attack animation at the hitbox's position using the "items1" sprite sheet.
 
-        attackSprite.setFlipX(facing > 0).setScale(1);// Flip the attack sprite based on the facing direction and scale it up for better visibility.
+        attackSprite.setFlipX(facing > 0).setScale(2);// Flip the attack sprite based on the facing direction and scale it up for better visibility.
 
         this.physics.add.existing(hitbox);// Add physics to the hitbox.
 
